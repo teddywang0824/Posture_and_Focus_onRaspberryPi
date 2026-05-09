@@ -12,6 +12,94 @@ from .config import CombineConfig
 from .models import AttentionState, SystemState, SystemEvent
 from .pose import VisionEstimator
 from .state_machine import SystemStateMachine
+class AppState:
+    trigger_calibration = False
+
+class WebStreamer:
+    import threading
+    frame_bytes = b''
+    lock = threading.Lock()
+
+    class Handler(__import__('http.server').server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/':
+                self.send_response(200)
+                self.send_header('Content-type', 'text/html')
+                self.end_headers()
+                html = """
+                <html>
+                <head>
+                    <title>MakeNTU Combine System</title>
+                    <meta name="viewport" content="width=device-width, initial-scale=1">
+                    <style>
+                        body { background: #111; color: #fff; font-family: sans-serif; text-align: center; }
+                        img { max-width: 100%; border: 2px solid #444; border-radius: 8px; }
+                        .btn { background: #ff4757; color: white; padding: 15px 30px; font-size: 18px; border: none; border-radius: 5px; cursor: pointer; margin-top: 20px; font-weight: bold; }
+                        .btn:hover { background: #ff6b81; }
+                    </style>
+                </head>
+                <body>
+                    <h2>AIOT Monitor Stream</h2>
+                    <div><img src="/stream.mjpg"/></div>
+                    <form action="/calibrate" method="post">
+                        <button class="btn" type="submit">Start 10s Calibration</button>
+                    </form>
+                </body>
+                </html>
+                """
+                self.wfile.write(html.encode('utf-8'))
+            elif self.path == '/stream.mjpg':
+                self.send_response(200)
+                self.send_header('Age', 0)
+                self.send_header('Cache-Control', 'no-cache, private')
+                self.send_header('Pragma', 'no-cache')
+                self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=FRAME')
+                self.end_headers()
+                try:
+                    import time
+                    while True:
+                        with WebStreamer.lock:
+                            fb = WebStreamer.frame_bytes
+                        if fb:
+                            self.wfile.write(b'--FRAME\r\n')
+                            self.send_header('Content-Type', 'image/jpeg')
+                            self.send_header('Content-Length', str(len(fb)))
+                            self.end_headers()
+                            self.wfile.write(fb)
+                            self.wfile.write(b'\r\n')
+                        time.sleep(0.05)
+                except Exception:
+                    pass
+            else:
+                self.send_error(404)
+        
+        def do_POST(self):
+            if self.path == '/calibrate':
+                AppState.trigger_calibration = True
+                self.send_response(303)
+                self.send_header('Location', '/')
+                self.end_headers()
+            else:
+                self.send_error(404)
+
+        def log_message(self, format, *args):
+            pass
+
+    @staticmethod
+    def start(port=5000):
+        import threading
+        from http.server import HTTPServer
+        server = HTTPServer(('0.0.0.0', port), WebStreamer.Handler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        print(f"Web streaming started on http://0.0.0.0:{port}")
+
+    @staticmethod
+    def update_frame(frame):
+        ret, jpeg = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if ret:
+            with WebStreamer.lock:
+                WebStreamer.frame_bytes = jpeg.tobytes()
 
 
 def main() -> int:
@@ -95,6 +183,8 @@ def run(config: CombineConfig) -> int:
 
     estimator = VisionEstimator(config)
     calibration = CalibrationBuffer(config)
+    
+    WebStreamer.start(config.web_port)
     state_machine = None
     
     system_state = SystemState.IDLE
@@ -176,15 +266,13 @@ def run(config: CombineConfig) -> int:
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
-            cv2.imshow("Combine System", frame)
+            WebStreamer.update_frame(frame)
             
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q") or key == 27:
-                break
-            elif key == ord("c") or key == ord("C"):
+            if AppState.trigger_calibration:
                 system_state = SystemState.CALIBRATING
                 calib_start_time = time.time()
                 calibration = CalibrationBuffer(config)
+                AppState.trigger_calibration = False
                 
     finally:
         estimator.close()
@@ -193,7 +281,7 @@ def run(config: CombineConfig) -> int:
             picam2.close()
         else:
             cap.release()
-        cv2.destroyAllWindows()
+        # cv2.destroyAllWindows()
 
     return 0
 

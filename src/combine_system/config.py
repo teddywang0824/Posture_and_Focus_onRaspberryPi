@@ -8,6 +8,7 @@ class CombineConfig:
     frame_width: int = 640
     frame_height: int = 480
     fps_limit: float = 30.0
+    web_port: int = 8000
 
     # Calibration settings (統一為 10 秒)
     calibration_seconds: float = 10.0
