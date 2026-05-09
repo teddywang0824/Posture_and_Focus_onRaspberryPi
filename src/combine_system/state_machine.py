@@ -8,6 +8,28 @@ from typing import Iterable, Optional
 from .config import CombineConfig
 from .models import AttentionState, AttentionZone, HeadPose, EyeState, PostureMetrics, SystemEvent, SystemState
 
+import requests
+import threading
+import time as _time
+
+_alert_cooldown: dict[str, float] = {}
+_ALERT_COOLDOWN_SECONDS = 120  # 同一個 API 兩分鐘內不重複發送
+
+def _send_alert_async(url: str):
+    if not url: return
+    now = _time.time()
+    last_sent = _alert_cooldown.get(url, 0)
+    if now - last_sent < _ALERT_COOLDOWN_SECONDS:
+        return  # 冷卻中，跳過
+    _alert_cooldown[url] = now
+    def task():
+        try:
+            requests.get(url, timeout=2)
+            print(f"Alert successfully sent to {url}")
+        except Exception as e:
+            print(f"Failed to send alert to {url}: {e}")
+    threading.Thread(target=task, daemon=True).start()
+
 
 class SystemStateMachine:
     def __init__(self, config: CombineConfig, zones: Iterable[AttentionZone], posture_baseline: dict) -> None:
@@ -86,6 +108,8 @@ class SystemStateMachine:
         
         distraction_count = sum(self._long_term_queue)
         if distraction_count >= self.config.long_term_distraction_threshold:
+            if getattr(self.config, 'alert_distraction_url', ''):
+                _send_alert_async(self.config.alert_distraction_url)
             self._long_term_queue.clear()
             distraction_count = 0
             
@@ -211,6 +235,8 @@ class SystemStateMachine:
         
         posture_distraction_count = sum(self._posture_long_term_queue)
         if posture_distraction_count >= self.config.posture_long_term_distraction_threshold:
+            if getattr(self.config, 'alert_posture_url', ''):
+                _send_alert_async(self.config.alert_posture_url)
             self._posture_long_term_queue.clear()
             posture_distraction_count = 0
             

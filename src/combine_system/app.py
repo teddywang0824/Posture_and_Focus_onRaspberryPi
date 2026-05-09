@@ -13,7 +13,8 @@ from .models import AttentionState, SystemState, SystemEvent
 from .pose import VisionEstimator
 from .state_machine import SystemStateMachine
 class AppState:
-    trigger_calibration = False
+    trigger_start = False
+    trigger_end = False
 
 class WebStreamer:
     import threading
@@ -34,16 +35,22 @@ class WebStreamer:
                     <style>
                         body { background: #111; color: #fff; font-family: sans-serif; text-align: center; }
                         img { max-width: 100%; border: 2px solid #444; border-radius: 8px; }
-                        .btn { background: #ff4757; color: white; padding: 15px 30px; font-size: 18px; border: none; border-radius: 5px; cursor: pointer; margin-top: 20px; font-weight: bold; }
-                        .btn:hover { background: #ff6b81; }
+                        .btn { color: white; padding: 15px 30px; font-size: 18px; border: none; border-radius: 5px; cursor: pointer; margin-top: 20px; font-weight: bold; display: inline-block; margin: 10px; }
+                        .btn-start { background: #2ed573; }
+                        .btn-start:hover { background: #7bed9f; }
+                        .btn-end { background: #ff4757; }
+                        .btn-end:hover { background: #ff6b81; }
+                        .btn-calib { background: #1e90ff; }
+                        .btn-calib:hover { background: #70a1ff; }
                     </style>
                 </head>
                 <body>
                     <h2>AIOT Monitor Stream</h2>
                     <div><img src="/stream.mjpg"/></div>
-                    <form action="/calibrate" method="post">
-                        <button class="btn" type="submit">Start 10s Calibration</button>
-                    </form>
+                    <div>
+                        <a class="btn btn-start" href="/start">Start</a>
+                        <a class="btn btn-end" href="/end">End</a>
+                    </div>
                 </body>
                 </html>
                 """
@@ -70,23 +77,31 @@ class WebStreamer:
                         time.sleep(0.05)
                 except Exception:
                     pass
+            elif self.path == '/start':
+                AppState.trigger_start = True
+                print("Received /start command")
+                self.send_response(200)
+                self.send_header('Content-type', 'text/plain')
+                self.end_headers()
+                self.wfile.write(b'OK: start')
+            elif self.path == '/end':
+                AppState.trigger_end = True
+                print("Received /end command")
+                self.send_response(200)
+                self.send_header('Content-type', 'text/plain')
+                self.end_headers()
+                self.wfile.write(b'OK: end')
             else:
                 self.send_error(404)
         
         def do_POST(self):
-            if self.path == '/calibrate':
-                AppState.trigger_calibration = True
-                self.send_response(303)
-                self.send_header('Location', '/')
-                self.end_headers()
-            else:
-                self.send_error(404)
+            self.send_error(405)
 
         def log_message(self, format, *args):
             pass
 
     @staticmethod
-    def start(port=5000):
+    def start(port=9547):
         import threading
         from http.server import HTTPServer
         server = HTTPServer(('0.0.0.0', port), WebStreamer.Handler)
@@ -219,13 +234,35 @@ def run(config: CombineConfig) -> int:
                     cv2.circle(frame, (cx, cy), r + 2, (0, 255, 255), 1, cv2.LINE_AA)
                     cv2.circle(frame, (cx, cy), 1, (0, 255, 255), -1, cv2.LINE_AA)
 
+            # 處理外部 /end 指令：立即重置回 IDLE（優先處理）
+            if AppState.trigger_end:
+                system_state = SystemState.IDLE
+                state_machine = None
+                print("System stopped via /end -> back to IDLE.")
+                AppState.trigger_end = False
+                AppState.trigger_start = False  # 清除可能同時存在的 start
+
+            # 處理外部 /start 指令：自動觸發校準
+            if AppState.trigger_start:
+                if system_state == SystemState.IDLE:
+                    system_state = SystemState.CALIBRATING
+                    calib_start_time = time.time()
+                    calibration = CalibrationBuffer(config)
+                    print("System started via /start -> auto calibrating...")
+                AppState.trigger_start = False
+
             if system_state == SystemState.IDLE:
-                cv2.putText(frame, "Press 'C' to start 10s Calibration", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+                cv2.putText(frame, "Waiting for /start ...", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
             
             elif system_state == SystemState.CALIBRATING:
                 elapsed = time.time() - calib_start_time
+                remaining = int(config.calibration_seconds - elapsed)
                 if elapsed < config.calibration_seconds:
-                    cv2.putText(frame, f"Calibrating... {int(config.calibration_seconds - elapsed)}s", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+                    cv2.putText(frame, f"Calibrating... {remaining}s", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+                    # 每秒印一次倒數
+                    if not hasattr(run, '_last_calib_print') or run._last_calib_print != remaining:
+                        print(f"[CALIB] Calibrating... {remaining}s remaining")
+                        run._last_calib_print = remaining
                     
                     if head_pose:
                         calibration.add_face(head_pose, eye_state)
@@ -259,6 +296,19 @@ def run(config: CombineConfig) -> int:
             elif system_state == SystemState.TRACKING:
                 event = state_machine.update(time.time(), head_pose, eye_state, face_lm, pose_lm)
                 _draw_overlay(frame, event, state_machine.zones, config)
+                
+                # 終端機 debug 輸出（每秒一次）
+                if not hasattr(run, '_last_debug_print') or time.time() - run._last_debug_print >= 1.0:
+                    run._last_debug_print = time.time()
+                    focus_str = f"Focus: {event.attention_state.value}"
+                    ratio_str = f"DistractRate: {event.distraction_ratio:.0%}"
+                    posture_str = "Posture: OK"
+                    if event.posture_metrics:
+                        pm = event.posture_metrics
+                        if pm.is_bad_posture:
+                            posture_str = f"Posture: BAD ({', '.join(pm.bad_posture_reasons)})"
+                        posture_str += f" | PostureRate: {pm.posture_ratio:.0%}"
+                    print(f"[TRACK] {focus_str} | {ratio_str} | {posture_str}")
 
             # Enforce FPS Limit
             process_time = time.time() - start_time
@@ -267,12 +317,7 @@ def run(config: CombineConfig) -> int:
                 time.sleep(sleep_time)
 
             WebStreamer.update_frame(frame)
-            
-            if AppState.trigger_calibration:
-                system_state = SystemState.CALIBRATING
-                calib_start_time = time.time()
-                calibration = CalibrationBuffer(config)
-                AppState.trigger_calibration = False
+
                 
     finally:
         estimator.close()
