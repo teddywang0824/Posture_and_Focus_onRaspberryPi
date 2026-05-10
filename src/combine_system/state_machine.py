@@ -13,7 +13,7 @@ import threading
 import time as _time
 
 _alert_cooldown: dict[str, float] = {}
-_ALERT_COOLDOWN_SECONDS = 120  # 同一個 API 兩分鐘內不重複發送
+_ALERT_COOLDOWN_SECONDS = 30  # 同一個 API 兩分鐘內不重複發送
 
 def _send_alert_async(url: str):
     if not url: return
